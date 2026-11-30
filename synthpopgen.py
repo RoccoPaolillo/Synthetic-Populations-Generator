@@ -39,7 +39,7 @@ def syntheticextraction(df_tuples, target_components, display_mode='split',
             raise ValueError(f'Incomplete constraint table: {ds}; supply explicit zeros')
     combos = list(product(*(categories[d] for d in dims)))
     grid = pd.DataFrame(combos, columns=dims)
-    maximal = [ds for ds in tables if not any(set(ds) < set(other) for other in tables)]
+    maximal = [ds for ds in tables if not any(set(ds) < set(other) for other in tables)] # to avoid counting double multiple levels
 
     def project(ds, table, shared):
         out = defaultdict(float)
