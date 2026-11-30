@@ -409,7 +409,8 @@ class PopulationModel(mesa.Model):
         self.char_cols = list(df_agents.columns)
 
         # initialization of each agent with characteristics from df_agents
-        PersonAgent.from_dataframe(self, df_agents)
+        for attrs in df_agents.to_dict(orient="records"):
+            PersonAgent(self, **attrs)
 
         # ---- Reporter: counts for each joint combination of all characteristics ----
         def cross_counts(model):
