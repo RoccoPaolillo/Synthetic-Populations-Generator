@@ -8,241 +8,159 @@ import pandas as pd
 import numpy as np
 
 
-def syntheticextraction(df_tuples, target_components, display_mode='split', synth_total=None, exclude_cols=None):
-    """
-    Perform synthetic population extraction using IPF-style probability construction.
+def syntheticextraction(df_tuples, target_components, display_mode='split',
+                        synth_total=None, exclude_cols=None, method='shared',
+                        max_iter=1000, tolerance=1e-8):
+    """Fit a full joint table using shared conditioning or IPF, then round."""
+    dims = [c for c in df_tuples if c not in {'value', 'n_active_dims'}
+            and c not in set(exclude_cols or [])]
+    tables = defaultdict(dict)
+    categories = {d: [] for d in dims}
+    for _, row in df_tuples.iterrows():
+        active = tuple(d for d in dims if pd.notna(row[d]) and str(row[d]).strip())
+        cats = tuple(str(row[d]).strip() for d in active)
+        value = float(row['value'])
+        if not np.isfinite(value) or value < 0 or not active:
+            raise ValueError('Invalid constraint: ' + str(row.to_dict()))
+        if cats in tables[active]:
+            raise ValueError(f'Duplicate constraint: {active}, {cats}')
+        tables[active][cats] = value
+        for d, c in zip(active, cats):
+            if c not in categories[d]:
+                categories[d].append(c)
+    if not tables or any(not categories[d] for d in dims):
+        raise ValueError('Missing constraints or categories')
+    totals = [sum(t.values()) for t in tables.values()]
+    N = totals[0]
+    if N <= 0 or not np.allclose(totals, N, rtol=0, atol=1e-6):
+        raise ValueError(f'Inconsistent distribution totals: {totals}')
+    for ds, table in tables.items():
+        if set(table) != set(product(*(categories[d] for d in ds))):
+            raise ValueError(f'Incomplete constraint table: {ds}; supply explicit zeros')
+    combos = list(product(*(categories[d] for d in dims)))
+    grid = pd.DataFrame(combos, columns=dims)
+    maximal = [ds for ds in tables if not any(set(ds) < set(other) for other in tables)] # to avoid counting double multiple levels
 
-    Args:
-        df_tuples: DataFrame with columns for each dimension (e.g., gender, age, hpt, hf) and 'value'
-        target_components: ["all"] OR list/tuple with length = #dimensions, using None for "any"
-        display_mode: 'split' (default) shows all combinations, 'aggregate' sums unspecified dimensions
-        synth_total: optional int target population size (only applied meaningfully for -f all).
-                     If provided, counts are allocated to sum EXACTLY to synth_total using
-                     the Hamilton / largest remainder method.
-        exclude_cols: optional columns to ignore as dimensions, e.g. ['unit'].
-    """
+    def project(ds, table, shared):
+        out = defaultdict(float)
+        for cats, value in table.items():
+            out[tuple(cats[ds.index(d)] for d in shared)] += value
+        return out
 
-    # Get dimension columns (all except 'value' and optional grouping columns such as 'unit')
-    exclude_cols = set(exclude_cols or [])
-    dimension_cols = [col for col in df_tuples.columns if col != 'value' and col not in exclude_cols]
+    # Check all shared margins, including redundant observed constraints.
+    for i, ds in enumerate(tables):
+        for other in list(tables)[i+1:]:
+            shared = tuple(d for d in ds if d in other)
+            if shared:
+                x = project(ds, tables[ds], shared)
+                y = project(other, tables[other], shared)
+                if any(abs(x[k]-y[k]) > 1e-6 for k in x.keys() | y.keys()):
+                    raise ValueError(f'Inconsistent shared margins: {ds}, {other}')
 
-    # Compute total population from first dimension's marginal only
-    # Find rows with exactly one non-NA dimension
-    marginal_mask = df_tuples[dimension_cols].notna().sum(axis=1) == 1
-    
-    totals = []
-    totals_by_dim = {}
-    
-    for dim in dimension_cols:
-        dim_marginals = df_tuples[marginal_mask & df_tuples[dim].notna()]
-        if len(dim_marginals) > 0:
-            dim_total = float(dim_marginals["value"].sum())
-        if dim_total > 0:
-            totals.append(dim_total)
-            totals_by_dim[dim] = dim_total
-    
-    if len(totals) == 0:
-        raise ValueError("Could not infer a valid total population from marginals (no positive marginal totals).")
-        
-    avg_total = float(np.mean(totals))
-    total_population = int(round(avg_total))
-    
-    if total_population <= 0:
-        raise ValueError("Could not infer a valid total population from marginals (average total <= 0).")
-    
-    
+    def shared_seed():
+        # Split independent components, then require a common separator
+        # for all maximal tables in each connected component.
+        remaining = list(maximal)
+        weights = np.ones(len(grid))
+        while remaining:
+            group = [remaining.pop(0)]
+            union = set(group[0])
+            changed = True
+            while changed:
+                changed = False
+                for ds in remaining[:]:
+                    if union.intersection(ds):
+                        group.append(ds); remaining.remove(ds)
+                        union.update(ds); changed = True
+            shared = tuple(d for d in dims if all(d in ds for ds in group))
+            for i, ds in enumerate(group):
+                for other in group[i+1:]:
+                    if set(ds).intersection(other) != set(shared):
+                        raise ValueError('Unsupported overlap for shared method; use --method ipf')
+            base = project(group[0], tables[group[0]], shared)
+            for i, combo in enumerate(combos):
+                row = dict(zip(dims, combo))
+                count = base[tuple(row[d] for d in shared)]
+                if count == 0:
+                    weights[i] = 0
+                    continue
+                factor = count / N
+                for ds in group:
+                    factor *= tables[ds][tuple(row[d] for d in ds)] / count
+                weights[i] *= factor
+        return weights
 
-    # Separate marginal and joint distributions
-    df_tuples = df_tuples.copy()
-    df_tuples['n_active_dims'] = df_tuples[dimension_cols].notna().sum(axis=1)
-    marginals = df_tuples[df_tuples['n_active_dims'] == 1].copy()
-    joints = df_tuples[df_tuples['n_active_dims'] >= 2].copy()
-
-    # Build marginal lookup: {(dimension, category): value}
-    marginal_lookup = {}
-    marginal_groups = defaultdict(list)
-
-    for _, row in marginals.iterrows():
-        for dim in dimension_cols:
-            val = row[dim]
-            if pd.notna(val) and str(val).strip() != '':
-                category = str(val).strip()
-                marginal_lookup[(dim, category)] = float(row['value'])
-                if category not in marginal_groups[dim]:
-                    marginal_groups[dim].append(category)
-
-    # Determine which dimensions we're working with
-    variables = [dim for dim in dimension_cols if dim in marginal_groups]
-
-    if len(variables) == 0:
-        raise ValueError("No marginal groups found. Check that your input has valid marginals.")
-
-    # Build all possible combinations (full joint grid)
-    all_combinations = list(product(*[marginal_groups[v] for v in variables]))
-
-    # Build joint distributions: {(dim1, dim2, ...): {(cat1, cat2, ...): value}}
-    joint_distributions = {}
-
-    for _, row in joints.iterrows():
-        active_dims = []
-        active_cats = []
-        for dim in dimension_cols:
-            val = row[dim]
-            if pd.notna(val) and str(val).strip() != '':
-                active_dims.append(dim)
-                active_cats.append(str(val).strip())
-
-        if len(active_dims) >= 2:
-            dims_tuple = tuple(active_dims)
-            cats_tuple = tuple(active_cats)
-            joint_distributions.setdefault(dims_tuple, {})[cats_tuple] = float(row['value'])
-
-    # Group joints by base (first dimension)
-    joint_groups_by_base = defaultdict(list)
-    for joint_dims in joint_distributions:
-        if len(joint_dims) >= 2:
-            base = joint_dims[0]
-            joint_groups_by_base[base].append(joint_dims)
-
-    # Determine filter mode for target_components
-    if isinstance(target_components, (list, tuple)) and len(target_components) == len(variables):
-        filter_mode = "tuple"
-    elif target_components == ["all"]:
-        filter_mode = "all"
+    if method not in ('shared', 'ipf', 'shared-ipf', 'legacy', 'legacy-ipf'):
+        raise ValueError('Unknown estimation method')
+    if method.startswith('legacy'):
+        groups = defaultdict(list)
+        for ds in tables:
+            if len(ds) >= 2:
+                groups[ds[0]].append(ds)
+        weights = []
+        for combo in combos:
+            row = dict(zip(dims, combo)); w = 1.; used = set()
+            for base, joints in groups.items():
+                count = tables[(base,)][(row[base],)]
+                if count > 0:
+                    w *= count / N
+                    for ds in joints:
+                        w *= tables[ds][tuple(row[d] for d in ds)] / count
+                        used.update(ds)
+            for d in dims:
+                if d not in used:
+                    w *= tables[(d,)][(row[d],)] / N
+            weights.append(w)
+        weights = np.asarray(weights)
+    elif method == 'ipf':
+        weights = np.ones(len(grid))
     else:
-        raise ValueError(
-            f"target_components must be either ['all'] or a tuple matching dimensions: [{', '.join(variables)}].\n"
-            f"Got: {target_components}\n"
-            f"Use None for dimensions you don't want to constrain.\n"
-            f"Example: [None, '30', 'no', 'no'] for age=30, hpt=no, hf=no, any gender"
-        )
-
-    # --------------------------
-    # Main probability construction
-    # --------------------------
-    rows = []
-    for combo in all_combinations:
-        combo_dict = dict(zip(variables, combo))
-        estimate = 1.0
-        used_vars = set()
-        used_joints = []
-
-        # Apply joint distributions using conditional probabilities
-        for base_var, joint_list in joint_groups_by_base.items():
-            base_val = combo_dict.get(base_var)
-            base_count = marginal_lookup.get((base_var, base_val), None)
-
-            if base_val is not None and base_count and base_count > 0:
-                conditional_product = 1.0
-                joint_conditional_used = False
-
-                for joint_dims in joint_list:
-                    joint_cats = tuple(combo_dict.get(dim) for dim in joint_dims)
-                    joint_val = joint_distributions[joint_dims].get(joint_cats, None)
-
-                    if joint_val is not None:
-                        # Conditional probability: P(joint) / P(base)
-                        conditional_product *= joint_val / base_count
-                        used_vars.update(joint_dims)
-                        used_joints.append('_'.join(joint_dims))
-                        joint_conditional_used = True
-
-                if joint_conditional_used:
-                    # Multiply by base probability and conditional product
-                    estimate *= (base_count / total_population) * conditional_product
-
-        # Apply remaining marginal probabilities for unused variables
-        for var in variables:
-            if var not in used_vars:
-                val = marginal_lookup.get((var, combo_dict[var]), 0.0)
-                estimate *= (val / total_population) if total_population > 0 else 0.0
-
-        rows.append({
-            'combination': '_'.join(combo),
-            'variables': '_'.join(variables),
-            'raw_estimate': float(estimate),
-            'weights_joints': ', '.join(sorted(set(used_joints))) if used_joints else 'none'
-        })
-
-    results_df = pd.DataFrame(rows)
-
-    # --------------------------
-    # Allocate integer counts
-    # - default: sum to inferred total_population
-    # - if synth_total is set: sum EXACTLY to synth_total (Hamilton / largest remainder)
-    # --------------------------
-    target_total = int(synth_total) if synth_total is not None else int(total_population)
-    if target_total < 0:
-        raise ValueError("--synth-total must be >= 0")
-
-    w = results_df["raw_estimate"].to_numpy(dtype=float)
-    w_sum = float(w.sum())
-    if w_sum <= 0:
-        raise ValueError("All estimated weights are zero; cannot allocate counts.")
-
-    scaled = (w / w_sum) * target_total
-    floors = np.floor(scaled).astype(int)
-    remainder = target_total - int(floors.sum())
-
-    frac = scaled - floors
-    order_desc = np.argsort(-frac)  # descending
-
-    if remainder > 0:
-        floors[order_desc[:remainder]] += 1
-    elif remainder < 0:
-        # rare: remove from smallest fractional parts
-        order_asc = np.argsort(frac)
-        floors[order_asc[:(-remainder)]] -= 1
-        floors = np.maximum(floors, 0)
-
-    results_df["estimated_count"] = floors
-    results_df = results_df.drop(columns=["raw_estimate"])
-
-    # --------------------------
-    # Filtering / output conversion to tuple-format
-    # --------------------------
-    if filter_mode == "tuple":
-        def match_tuple(combo_str: str) -> bool:
-            parts = combo_str.split('_')
-            if len(parts) != len(target_components):
-                return False
-            for target, actual in zip(target_components, parts):
-                if target is not None and str(target) != actual:
-                    return False
-            return True
-
-        matching_rows = results_df[results_df['combination'].apply(match_tuple)]
-        total_est = int(matching_rows['estimated_count'].sum())
-
-        # Convert to tuple format matching input structure
-        output_rows = []
-        for _, row in matching_rows.iterrows():
-            parts = row['combination'].split('_')
-            tuple_row = {dim: val for dim, val in zip(dimension_cols, parts)}
-            tuple_row['value'] = int(row['estimated_count'])
-            output_rows.append(tuple_row)
-
-        results_df = pd.DataFrame(output_rows)
-
+        weights = shared_seed()
+    if weights.sum() <= 0:
+        raise ValueError('No positive initial support')
+    weights = weights / weights.sum() * N
+    constraints = []
+    for ds, table in tables.items():
+        for cats, observed in table.items():
+            mask = np.ones(len(grid), dtype=bool)
+            for d, c in zip(ds, cats):
+                mask &= grid[d].to_numpy() == c
+            constraints.append((mask, observed))
+    if method in ('ipf', 'shared-ipf', 'legacy-ipf'):
+        if max_iter < 1 or tolerance <= 0:
+            raise ValueError('Invalid IPF settings')
+        for iteration in range(max_iter):
+            for mask, observed in constraints:
+                predicted = weights[mask].sum()
+                if observed == 0:
+                    weights[mask] = 0
+                elif predicted > 0:
+                    weights[mask] *= observed / predicted
+                else:
+                    raise ValueError('Positive constraint has zero estimated support')
+            error = max(abs(weights[m].sum()-v)/max(v,1) for m,v in constraints)
+            if error <= tolerance:
+                print(f'IPF converged after {iteration+1} iterations; error={error:.3g}', file=sys.stderr)
+                break
+        else:
+            raise ValueError(f'IPF failed to converge; maximum relative error={error:.6g}')
+    target = int(round(N)) if synth_total is None else int(synth_total)
+    if target < 0:
+        raise ValueError('Negative target population')
+    scaled = weights / weights.sum() * target
+    counts = np.floor(scaled).astype(int)
+    remainder = target - counts.sum()
+    counts[np.argsort(-(scaled-counts), kind='stable')[:remainder]] += 1
+    grid['value'] = counts
+    if target_components != ['all']:
+        if len(target_components) != len(dims):
+            raise ValueError('Filter does not match dimensions')
+        for d, c in zip(dims, target_components):
+            if c is not None:
+                grid = grid[grid[d] == str(c)]
         if display_mode == 'aggregate':
-            agg_row = {}
-            for dim, target in zip(dimension_cols, target_components):
-                agg_row[dim] = target if target is not None else ''
-            agg_row['value'] = int(total_est)
-            results_df = pd.DataFrame([agg_row])
-
-    else:
-        # "all" mode, return full joint in tuple format
-        output_rows = []
-        for _, row in results_df.iterrows():
-            parts = row['combination'].split('_')
-            tuple_row = {dim: val for dim, val in zip(dimension_cols, parts)}
-            tuple_row['value'] = int(row['estimated_count'])
-            output_rows.append(tuple_row)
-
-        results_df = pd.DataFrame(output_rows)
-
-    return results_df
+            grid = pd.DataFrame([{**dict(zip(dims, target_components)), 'value': int(grid.value.sum())}])
+    return grid.reset_index(drop=True)
 
 
 def parse_filter(filter_str, df_tuples, exclude_cols=None):
@@ -552,7 +470,7 @@ cross_df = pd.DataFrame(rows)
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Synthetic population extraction using IPF algorithm',
+        description='Synthetic population extraction using shared conditioning or IPF',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -647,6 +565,9 @@ Examples:
         help='Name of the spatial-unit column used with --by-unit (default: unit).'
     )
 
+    parser.add_argument('--method', choices=['shared', 'ipf', 'shared-ipf', 'legacy', 'legacy-ipf'], default='shared')
+    parser.add_argument('--max-iter', type=int, default=1000)
+    parser.add_argument('--tolerance', type=float, default=1e-8)
     args = parser.parse_args()
 
     try:
@@ -697,7 +618,8 @@ Examples:
                 df_unit_model,
                 target_components,
                 display_mode=args.display,
-                synth_total=args.synth_total
+                synth_total=args.synth_total,
+                method=args.method, max_iter=args.max_iter, tolerance=args.tolerance
                 )
 
                 synthetic_unit.insert(0, args.unit_col, unit_value)
@@ -741,7 +663,8 @@ Examples:
                 df_tuples,
                 target_components,
                 display_mode=args.display,
-                synth_total=args.synth_total
+                synth_total=args.synth_total,
+                method=args.method, max_iter=args.max_iter, tolerance=args.tolerance
             )
 
             if args.validate is not None:
